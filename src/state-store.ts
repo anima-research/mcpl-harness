@@ -29,43 +29,164 @@ export interface JsonPatchOperation {
   from?: string;
 }
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ARRAY_INDEX_RE = /^(?:0|[1-9]\d*)$/;
+
+function assertSafeKey(key: string): void {
+  if (FORBIDDEN_KEYS.has(key)) {
+    throw new Error(`Forbidden JSON Pointer segment: "${key}"`);
+  }
+}
+
 function parsePointer(pointer: string): string[] {
+  if (typeof pointer !== 'string') throw new Error('Invalid JSON Pointer: must be a string');
   if (pointer === '') return [];
   if (!pointer.startsWith('/')) throw new Error(`Invalid JSON Pointer: ${pointer}`);
-  return pointer.slice(1).split('/').map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+  return pointer.slice(1).split('/').map((raw) => {
+    if (/~(?![01])/.test(raw)) {
+      throw new Error(`Invalid JSON Pointer escape in "${pointer}"`);
+    }
+    const seg = raw.replace(/~1/g, '/').replace(/~0/g, '~');
+    assertSafeKey(seg);
+    return seg;
+  });
+}
+
+function parseArrayIndex(seg: string, length: number, allowEnd: boolean): number {
+  if (seg === '-') {
+    if (allowEnd) return length;
+    throw new Error('Array index "-" is not valid for this operation');
+  }
+  if (!ARRAY_INDEX_RE.test(seg)) {
+    throw new Error(`Invalid array index: "${seg}"`);
+  }
+  const idx = Number(seg);
+  const max = allowEnd ? length : length - 1;
+  if (!Number.isSafeInteger(idx) || idx < 0 || idx > max) {
+    throw new Error(`Array index ${idx} out of bounds (length ${length})`);
+  }
+  return idx;
 }
 
 function navigateTo(doc: unknown, segments: string[]): [Record<string, unknown> | unknown[], string] {
   let current: unknown = doc;
   for (let i = 0; i < segments.length - 1; i++) {
     const seg = segments[i]!;
-    if (Array.isArray(current)) current = current[Number(seg)];
-    else if (current !== null && typeof current === 'object') current = (current as Record<string, unknown>)[seg];
-    else throw new Error(`Cannot navigate path segment "${seg}": not an object/array`);
+    if (Array.isArray(current)) {
+      const idx = parseArrayIndex(seg, current.length, false);
+      current = current[idx];
+    } else if (current !== null && typeof current === 'object') {
+      if (!Object.hasOwn(current, seg)) {
+        throw new Error(`Path segment "${seg}" does not exist`);
+      }
+      current = (current as Record<string, unknown>)[seg];
+    } else {
+      throw new Error(`Cannot navigate path segment "${seg}": not an object/array`);
+    }
+  }
+  if (current === null || typeof current !== 'object') {
+    throw new Error(`Cannot access "${segments[segments.length - 1]!}": parent is not an object/array`);
   }
   return [current as Record<string, unknown> | unknown[], segments[segments.length - 1]!];
 }
 
-function valueAt(doc: unknown, pointer: string): unknown {
-  const segments = parsePointer(pointer);
+function valueAt(doc: unknown, segments: string[]): unknown {
   if (segments.length === 0) return doc;
   const [parent, key] = navigateTo(doc, segments);
-  return Array.isArray(parent) ? parent[Number(key)] : (parent as Record<string, unknown>)[key];
+  if (Array.isArray(parent)) {
+    const idx = parseArrayIndex(key, parent.length, false);
+    return parent[idx];
+  }
+  if (!Object.hasOwn(parent, key)) {
+    throw new Error(`Path does not exist: "${key}"`);
+  }
+  return parent[key];
 }
 
-function removeAt(doc: unknown, pointer: string): void {
-  const [parent, key] = navigateTo(doc, parsePointer(pointer));
-  if (Array.isArray(parent)) parent.splice(Number(key), 1);
-  else delete (parent as Record<string, unknown>)[key];
+function removeAt(doc: unknown, segments: string[]): unknown {
+  if (segments.length === 0) {
+    throw new Error('Cannot remove root document');
+  }
+  const [parent, key] = navigateTo(doc, segments);
+  if (Array.isArray(parent)) {
+    const idx = parseArrayIndex(key, parent.length, false);
+    return parent.splice(idx, 1)[0];
+  }
+  if (!Object.hasOwn(parent, key)) {
+    throw new Error(`Cannot remove nonexistent key: "${key}"`);
+  }
+  const removed = parent[key];
+  delete parent[key];
+  return removed;
 }
 
-function addAt(doc: unknown, pointer: string, value: unknown): unknown {
-  const segments = parsePointer(pointer);
+function addAt(doc: unknown, segments: string[], value: unknown): unknown {
   if (segments.length === 0) return value;
   const [parent, key] = navigateTo(doc, segments);
-  if (Array.isArray(parent)) parent.splice(key === '-' ? parent.length : Number(key), 0, value);
-  else (parent as Record<string, unknown>)[key] = value;
+  if (Array.isArray(parent)) {
+    const idx = parseArrayIndex(key, parent.length, true);
+    parent.splice(idx, 0, value);
+  } else {
+    parent[key] = value;
+  }
   return doc;
+}
+
+function replaceAt(doc: unknown, segments: string[], value: unknown): unknown {
+  if (segments.length === 0) return value;
+  const [parent, key] = navigateTo(doc, segments);
+  if (Array.isArray(parent)) {
+    const idx = parseArrayIndex(key, parent.length, false);
+    parent[idx] = value;
+  } else {
+    if (!Object.hasOwn(parent, key)) {
+      throw new Error(`Cannot replace nonexistent key: "${key}"`);
+    }
+    parent[key] = value;
+  }
+  return doc;
+}
+
+function isProperPrefix(prefix: string[], target: string[]): boolean {
+  if (prefix.length >= target.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix[i] !== target[i]) return false;
+  }
+  return true;
+}
+
+/** Semantic JSON equality (RFC 6902 §4.6 — key-order independent for objects). */
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aArr = Array.isArray(a);
+  const bArr = Array.isArray(b);
+  if (aArr !== bArr) return false;
+  if (aArr) {
+    const aa = a as unknown[];
+    const ba = b as unknown[];
+    if (aa.length !== ba.length) return false;
+    for (let i = 0; i < aa.length; i++) {
+      if (!jsonEqual(aa[i], ba[i])) return false;
+    }
+    return true;
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const aKeys = Object.keys(ao);
+  const bKeys = Object.keys(bo);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.hasOwn(bo, k) || !jsonEqual(ao[k], bo[k])) return false;
+  }
+  return true;
+}
+
+function requireValue(op: JsonPatchOperation): unknown {
+  if (!('value' in op) || op.value === undefined) {
+    throw new Error(`JSON Patch "${op.op}" requires a "value" member`);
+  }
+  return op.value;
 }
 
 /** Apply an RFC-6902 JSON Patch to a deep clone of `doc`. Supports all ops. */
@@ -75,33 +196,48 @@ export function applyJsonPatch(doc: unknown, ops: JsonPatchOperation[]): unknown
     const segments = parsePointer(op.path);
     switch (op.op) {
       case 'add':
-        result = addAt(result, op.path, op.value);
+        result = addAt(result, segments, structuredClone(requireValue(op)));
         break;
       case 'remove':
-        removeAt(result, op.path);
+        removeAt(result, segments);
         break;
-      case 'replace': {
-        if (segments.length === 0) { result = op.value; break; }
-        const [parent, key] = navigateTo(result, segments);
-        if (Array.isArray(parent)) parent[Number(key)] = op.value;
-        else (parent as Record<string, unknown>)[key] = op.value;
+      case 'replace':
+        result = replaceAt(result, segments, structuredClone(requireValue(op)));
         break;
-      }
       case 'move': {
-        const moved = valueAt(result, op.from!);
-        removeAt(result, op.from!);
-        result = addAt(result, op.path, structuredClone(moved));
+        if (typeof op.from !== 'string') {
+          throw new Error('JSON Patch "move" requires a string "from" member');
+        }
+        const fromSegs = parsePointer(op.from);
+        if (isProperPrefix(fromSegs, segments)) {
+          throw new Error(`Cannot move "${op.from}" into its own subtree "${op.path}"`);
+        }
+        if (fromSegs.length === segments.length && fromSegs.every((s, i) => s === segments[i])) {
+          valueAt(result, fromSegs);
+          break;
+        }
+        const moved = removeAt(result, fromSegs);
+        result = addAt(result, segments, structuredClone(moved));
         break;
       }
-      case 'copy':
-        result = addAt(result, op.path, structuredClone(valueAt(result, op.from!)));
+      case 'copy': {
+        if (typeof op.from !== 'string') {
+          throw new Error('JSON Patch "copy" requires a string "from" member');
+        }
+        const fromSegs = parsePointer(op.from);
+        result = addAt(result, segments, structuredClone(valueAt(result, fromSegs)));
         break;
+      }
       case 'test': {
-        const actual = valueAt(result, op.path);
-        if (JSON.stringify(actual) !== JSON.stringify(op.value))
+        const expected = requireValue(op);
+        const actual = valueAt(result, segments);
+        if (!jsonEqual(actual, expected)) {
           throw new Error(`JSON Patch test failed at "${op.path}"`);
+        }
         break;
       }
+      default:
+        throw new Error(`Unknown JSON Patch op: ${String((op as { op?: unknown }).op)}`);
     }
   }
   return result;
@@ -238,7 +374,13 @@ export class StateStore {
       patch: cp.patch,
       at: this.nowIso(),
     };
-    if (node.parent) tree.nodes.get(node.parent)?.children.push(cp.checkpoint);
+    const prevCurrent = tree.current;
+    if (node.parent) {
+      const parentNode = tree.nodes.get(node.parent);
+      if (parentNode && !parentNode.children.includes(cp.checkpoint)) {
+        parentNode.children.push(cp.checkpoint);
+      }
+    }
     tree.nodes.set(cp.checkpoint, node);
     tree.current = cp.checkpoint;
 
@@ -247,7 +389,11 @@ export class StateStore {
         tree.currentState = structuredClone(cp.data);
       } else if (cp.patch) {
         try {
-          tree.currentState = applyJsonPatch(tree.currentState ?? {}, cp.patch);
+          const base =
+            node.parent !== null && node.parent !== prevCurrent && tree.nodes.has(node.parent)
+              ? this.reconstruct(tree, node.parent)
+              : (tree.currentState ?? {});
+          tree.currentState = applyJsonPatch(base, cp.patch);
         } catch {
           /* keep last good state on patch failure */
         }
@@ -308,8 +454,10 @@ export class StateStore {
 
   private reconstruct(tree: FeatureSetTree, checkpoint: string): unknown {
     const path: CheckpointNode[] = [];
+    const visited = new Set<string>();
     let cur: string | null = checkpoint;
-    while (cur !== null) {
+    while (cur !== null && !visited.has(cur)) {
+      visited.add(cur);
       const node = tree.nodes.get(cur);
       if (!node) break;
       path.unshift(node);
