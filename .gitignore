@@ -6,3 +6,4 @@ dist/
 # runtime host-state artifacts (per-session)
 .mcpl-harness-state.json
 *-state.json
+*-state.json.*
